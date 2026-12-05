@@ -8,6 +8,7 @@ import GLib from 'gi://GLib';
 
 import { ExtensionPreferences, gettext as _ } from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 
+import { BATTERIES } from './library/constants.js';
 import { formatRecentLogEvents, resolveLogFilePath } from './library/logging-model.js';
 import { safeErrorMessage } from './library/sanitize.js';
 
@@ -19,137 +20,29 @@ const PROJECT_URL = 'https://github.com/DarkPhilosophy/batt-watt-power-monitor';
 const ISSUE_URL = `${PROJECT_URL}/issues`;
 const RECENT_LOG_LINE_LIMIT = 80;
 const CHANGELOG = `
-SETTINGS MIGRATION, POWER FIX & TEST SUITE
+GNOME 51 SUPPORT, SAFE MIGRATION & ASYNC LOGGING
 
-RELIABILITY, IDIOMATIC CLEANUP & TEST COVERAGE
+GNOME Shell 51: Add support for the GNOME 51 series. When Quick Settings is not ready at login, the panel override is installed on the next regular refresh (#12). Automatic selection uses UPower's composite battery when available.
 
-Power Reading Fix (#10): Fixed wattage getting stuck at a constant, bogus value (e.g. -7.7 W) on batteries that expose power_now but not current_now. The power source is now re-evaluated every cycle (computePower) instead of caching a one-shot detection that could be poisoned by the async file-cache race at boot. It falls back to current_now * voltage_now only when both are readable, otherwise reports 0 instead of a negative sentinel, and self-corrects once power_now resolves.
+Settings migration: Upgrade saved preferences in one GSettings transaction without launching dconf from GNOME Shell. Existing values in the new keys take precedence.
 
-Kebab-case Settings Schema: Renamed all flat GSettings keys to idiomatic kebab-case (e.g. showicon to show-icon, loglevel to log-level). A one-time migration at first enable copies any existing user values straight from dconf into the new keys and then removes the legacy keys, so upgrades keep your configuration.
+Preferences: Keep the six-page sidebar and its icons. Fix the GNOME 51 page-ownership error ("Extension did not provide any UI") and the error raised when closing the window.
 
-Sanitized Logging: Every log line is now redacted (Bearer tokens, JWT-like values, access/refresh tokens) and length-capped before being written to the console or a file.
+Panel text: Watts appear only while charging or discharging; the ? shown for an unknown state is gone. While a hide option is active, the Quick Settings title is cleared instead of keeping stale text.
 
-Refined About Page: Dedicated rows with icons for Extension version, Build date, Build ID (debug-gated), Data source, Project Homepage, and Report an Issue.
+Packaging: Stop the build on Shexli findings, including warnings.
 
-Refined Debug Page: Added a Diagnostics group - copy sanitized configuration as JSON, and a Recent Log Events viewer showing the last 80 sanitized log lines.
+Battery selection: Use one UPower device for percentage, remaining time and watts, with a matching sysfs fallback and automatic selection when the chosen pack is unavailable.
 
-Live Debug Toggle: Changing debug or logging settings now reconfigures the logger immediately instead of requiring a re-enable.
+Debug logging: Batch file writes asynchronously, preserving redaction, order and the previous log backup.
 
-Build Tooling Modernized: Migrated all .scripts to ES modules (.mjs), made linting blocking, and switched build-metadata injection (BUILD_DATE / BUILD_ID) to value-agnostic regex so it never depends on a hardcoded placeholder value.
-
-Test Suite: Added Node (node --test) and GJS test modules covering credential redaction, log path resolution and formatting, the #10 power selection, constants, utility formatting and colors, plus structural regression guards.`;
+Build and release: Make ZIPs reproducible without modifying sources. Validate pull requests read-only and publish only from matching release tags.`;
 
 export default class BattConsumptionPreferences extends ExtensionPreferences {
-    _switchToNavigationSplitViews(window) {
-        // Attach first real PreferencesPage to avoid Adw warnings
-        this._windowPageAdded = false;
-
-        // Add AdwNavigationSplitView and componenents
-        const splitView = new Adw.NavigationSplitView({
-            hexpand: true,
-            vexpand: true,
-            sidebar_width_fraction: 0.3,
-        });
-        const breakpointBin = new Adw.BreakpointBin({
-            width_request: 100,
-            height_request: 100,
-        });
-        const breakpoint = new Adw.Breakpoint();
-        breakpoint.set_condition(Adw.BreakpointCondition.parse('max-width: 600px'));
-        breakpoint.add_setter(splitView, 'collapsed', true);
-        breakpointBin.add_breakpoint(breakpoint);
-        breakpointBin.set_child(splitView);
-        window.set_content(breakpointBin);
-
-        // AdwNavigationSplitView Sidebar configuration
-        const splitViewSidebar = new Adw.NavigationPage({
-            title: _('Settings'),
-        });
-        const sidebarToolbar = new Adw.ToolbarView();
-        const sidebarHeader = new Adw.HeaderBar();
-        const sidebarBin = new Adw.Bin();
-        this._sidebarListBox = new Gtk.ListBox();
-        this._sidebarListBox.add_css_class('navigation-sidebar');
-        sidebarBin.set_child(this._sidebarListBox);
-        sidebarToolbar.set_content(sidebarBin);
-        sidebarToolbar.add_top_bar(sidebarHeader);
-        splitViewSidebar.set_child(sidebarToolbar);
-        splitView.set_sidebar(splitViewSidebar);
-
-        // Content configuration
-        const splitViewContent = new Adw.NavigationPage();
-        this._contentToastOverlay = new Adw.ToastOverlay();
-        const contentToolbar = new Adw.ToolbarView();
-        const contentHeader = new Adw.HeaderBar();
-        const stack = new Gtk.Stack({
-            transition_type: Gtk.StackTransitionType.CROSSFADE,
-        });
-        contentToolbar.set_content(stack);
-        contentToolbar.add_top_bar(contentHeader);
-        this._contentToastOverlay.set_child(contentToolbar);
-        splitViewContent.set_child(this._contentToastOverlay);
-        splitView.set_content(splitViewContent);
-
-        this._firstPageAdded = false;
-        this._addPage = page => {
-            const row = new Gtk.ListBoxRow();
-            row._name = page.get_name ? page.get_name() : 'page';
-            row._title = page.get_title();
-            row._id = (row._title || 'id').toLowerCase().replace(/\s+/g, '-');
-            const rowIcon = new Gtk.Image({ icon_name: page.get_icon_name() });
-            const rowLabel = new Gtk.Label({ label: row._title, xalign: 0 });
-            const box = new Gtk.Box({
-                spacing: 12,
-                margin_top: 12,
-                margin_bottom: 12,
-                margin_start: 12,
-                margin_end: 12,
-            });
-            box.append(rowIcon);
-            box.append(rowLabel);
-            row.set_child(box);
-            row.set_activatable(true);
-            stack.add_named(page, row._id);
-            this._sidebarListBox.append(row);
-
-            if (!this._windowPageAdded) {
-                window.add(page); // attach real page to satisfy Adw.PreferencesWindow
-                this._windowPageAdded = true;
-            }
-
-            if (!this._firstPageAdded) {
-                splitViewContent.set_title(row._title);
-                this._firstPageAdded = true;
-                // Auto-select first row logic if needed, but 'row-activated' might need manual trigger
-            }
-        };
-
-        this._sidebarListBox.connect('row-activated', (listBox, row) => {
-            if (!row) return;
-            splitView.set_show_content(true);
-            splitViewContent.set_title(row._title);
-            stack.set_visible_child_name(row._id);
-        });
-    }
-
     fillPreferencesWindow(window) {
         const settings = this.getSettings();
 
-        // Setup custom sidebar layout
         window.set_default_size(900, 700);
-        this._switchToNavigationSplitViews(window);
-
-        // Clean up window-scoped objects on close to avoid EGO-L-006 warnings
-        window.connect('close-request', () => {
-            if (this._sidebarListBox) {
-                this._sidebarListBox.destroy();
-                this._sidebarListBox = null;
-            }
-            if (this._contentToastOverlay) {
-                this._contentToastOverlay.destroy();
-                this._contentToastOverlay = null;
-            }
-        });
 
         // Helper to add icon to row
         const addIcon = (row, iconName) => {
@@ -230,12 +123,12 @@ export default class BattConsumptionPreferences extends ExtensionPreferences {
 
         const batteryRow = new Adw.ActionRow({
             title: _('Battery Device'),
-            subtitle: _('Select specific battery to monitor'),
+            subtitle: _('Use the selected battery when available, otherwise use automatic detection'),
         });
         addIcon(batteryRow, 'battery-symbolic');
         const batteryCombo = new Gtk.DropDown({
             valign: Gtk.Align.CENTER,
-            model: Gtk.StringList.new(['AUTOMATIC', 'BAT0', 'BAT1', 'BAT2']),
+            model: Gtk.StringList.new([_('Automatic'), ...Object.keys(BATTERIES)]),
         });
         batteryCombo.set_selected(settings.get_int('battery'));
         batteryCombo.connect('notify::selected', widget => {
@@ -824,12 +717,12 @@ export default class BattConsumptionPreferences extends ExtensionPreferences {
         clearBtn.connect('clicked', () => {
             try {
                 Gio.File.new_for_path(resolveLogPath()).delete(null);
-                this._contentToastOverlay?.add_toast(new Adw.Toast({ title: _('Log file cleared') }));
+                window.add_toast(new Adw.Toast({ title: _('Log file cleared') }));
             } catch (error) {
                 const message = error.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND)
                     ? _('The log file is already empty')
                     : safeErrorMessage(error);
-                this._contentToastOverlay?.add_toast(new Adw.Toast({ title: message }));
+                window.add_toast(new Adw.Toast({ title: message }));
             }
         });
         clearReq.add_suffix(clearBtn);
@@ -874,9 +767,9 @@ export default class BattConsumptionPreferences extends ExtensionPreferences {
             };
             try {
                 copyText(JSON.stringify(diagnostics, null, 2));
-                this._contentToastOverlay?.add_toast(new Adw.Toast({ title: _('Sanitized diagnostics copied') }));
+                window.add_toast(new Adw.Toast({ title: _('Sanitized diagnostics copied') }));
             } catch (error) {
-                this._contentToastOverlay?.add_toast(new Adw.Toast({ title: safeErrorMessage(error) }));
+                window.add_toast(new Adw.Toast({ title: safeErrorMessage(error) }));
             }
         });
         diagnosticsRow.add_suffix(copyDiagnosticsButton);
@@ -1081,12 +974,49 @@ export default class BattConsumptionPreferences extends ExtensionPreferences {
 
         aboutPage.add(projectGroup);
 
-        // Add pages to window
-        this._addPage(generalPage);
-        this._addPage(appearancePage);
-        this._addPage(stylePage);
-        this._addPage(debugPage);
-        this._addPage(changelogPage);
-        this._addPage(aboutPage);
+        const pages = [generalPage, appearancePage, stylePage, debugPage, changelogPage, aboutPage];
+        const sidebar = new Gtk.ListBox({ css_classes: ['navigation-sidebar'] });
+        for (const page of pages) {
+            const box = new Gtk.Box({
+                spacing: 12,
+                margin_top: 12,
+                margin_bottom: 12,
+                margin_start: 12,
+                margin_end: 12,
+            });
+            box.append(new Gtk.Image({ icon_name: page.get_icon_name() }));
+            box.append(new Gtk.Label({ label: page.get_title(), xalign: 0 }));
+            sidebar.append(new Gtk.ListBoxRow({ child: box }));
+        }
+
+        const sidebarToolbar = new Adw.ToolbarView({ content: sidebar });
+        sidebarToolbar.add_top_bar(new Adw.HeaderBar());
+        const stack = new Gtk.Stack({ transition_type: Gtk.StackTransitionType.CROSSFADE });
+        for (const page of pages) stack.add_child(page);
+        const contentToolbar = new Adw.ToolbarView({ content: stack });
+        contentToolbar.add_top_bar(new Adw.HeaderBar());
+        const detailPage = new Adw.NavigationPage({ title: generalPage.get_title(), child: contentToolbar });
+        const split = new Adw.NavigationSplitView({
+            sidebar: new Adw.NavigationPage({ title: _('Settings'), child: sidebarToolbar }),
+            content: detailPage,
+            sidebar_width_fraction: 0.3,
+        });
+        const bin = new Adw.BreakpointBin({ width_request: 100, height_request: 100, child: split });
+        const breakpoint = new Adw.Breakpoint();
+        breakpoint.set_condition(Adw.BreakpointCondition.parse('max-width: 600px'));
+        breakpoint.add_setter(split, 'collapsed', true);
+        bin.add_breakpoint(breakpoint);
+        // GNOME requires a visible preferences page. An empty host page satisfies that check while the
+        // sidebar is shown as a non-poppable subpage, so the window keeps its own toast overlay.
+        window.add(new Adw.PreferencesPage());
+        window.push_subpage(new Adw.NavigationPage({ title: _('Settings'), child: bin, can_pop: false }));
+
+        sidebar.select_row(sidebar.get_row_at_index(0));
+        sidebar.connect('row-activated', (_list, row) => {
+            const page = pages[row.get_index()];
+            stack.set_visible_child(page);
+            detailPage.set_title(page.get_title());
+            split.set_show_content(true);
+        });
     }
 }

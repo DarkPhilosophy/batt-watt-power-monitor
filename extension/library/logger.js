@@ -3,7 +3,14 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
 import { sanitizeText } from './sanitize.js';
-import { resolveLogFilePath as resolveModelLogPath } from './logging-model.js';
+import { DEFAULT_LOG_BASENAME, resolveLogFilePath } from './logging-model.js';
+
+for (const method of ['query_info_async', 'make_directory_async', 'move_async', 'append_to_async']) {
+    Gio._promisify(Gio.File.prototype, method);
+}
+for (const method of ['write_all_async', 'close_async']) {
+    Gio._promisify(Gio.OutputStream.prototype, method);
+}
 
 export const LogLevel = {
     VERBOSE: 0,
@@ -13,180 +20,165 @@ export const LogLevel = {
     ERROR: 4,
 };
 
-const LOG_LEVEL_NAMES = {
-    [LogLevel.VERBOSE]: '[VERBOSE]',
-    [LogLevel.DEBUG]: '[DEBUG]',
-    [LogLevel.INFO]: '[INFO]',
-    [LogLevel.WARN]: '[WARN]',
-    [LogLevel.ERROR]: '[ERROR]',
-};
-
-let _debug = false;
-let _logLevel = LogLevel.WARN;
-let _logToFile = false;
-let _logPath = null;
-let _logInitialized = false;
-let _prefix = '[Extension]';
+const LOG_LEVEL_NAMES = ['[VERBOSE]', '[DEBUG]', '[INFO]', '[WARN]', '[ERROR]'];
+const IO_PRIORITY = GLib.PRIORITY_LOW;
+const MAX_PENDING_LINES = 256;
+const MAX_BATCH_LINES = 32;
+const encoder = new TextEncoder();
+const pending = [];
+let writing = null;
+let dropped = 0;
+let debugEnabled = false;
+let level = LogLevel.WARN;
+let logToFile = false;
+let target = null;
+let prefix = '[Extension]';
 
 /**
  * Initialize the logger.
  *
- * @param {string} prefix - Log prefix (e.g. '[MyExtension]')
+ * @param {string} name - Prefix for diagnostics.
  */
-export function init(prefix) {
-    _prefix = prefix;
+export function init(name) {
+    prefix = name;
 }
 
 /**
- * Update logger state from settings.
+ * Update logger settings without redirecting already queued entries.
  *
- * @param {object} settings - Gio.Settings object
+ * @param {Gio.Settings} settings - Extension preferences.
  */
 export function updateSettings(settings) {
-    if (!settings) return;
-    _debug = settings.get_boolean('debug');
-    _logLevel = settings.get_int('log-level');
-    _logToFile = settings.get_boolean('log-to-file');
-    const newPath = settings.get_string('log-file-path');
-
-    // Reset initialization if path changes
-    if (_logInitialized && _logPath !== newPath) {
-        _logInitialized = false;
-    }
-    _logPath = newPath;
+    debugEnabled = settings.get_boolean('debug');
+    level = settings.get_int('log-level');
+    logToFile = settings.get_boolean('log-to-file');
+    const path = settings.get_string('log-file-path').trim();
+    if (target?.path !== path) target = { path, file: null };
 }
 
 /**
- * Resolve log file path.
+ * Stop accepting new lines and let the bounded queue finish without blocking Shell.
  *
- * @returns {string} Absolute path to log file
+ * @returns {Promise<void>|null} Completion of pending writes, if any.
  */
-function resolveLogFilePath() {
-    return resolveModelLogPath(_logPath, {
-        cacheDir: GLib.get_user_cache_dir(),
-        homeDir: GLib.get_home_dir(),
-        isDirectory: candidate => GLib.file_test(candidate, GLib.FileTest.IS_DIR),
+export function stop() {
+    debugEnabled = false;
+    logToFile = false;
+    target = null;
+    return writing;
+}
+
+/**
+ * Create a log directory and any missing ancestors off the Shell thread.
+ *
+ * @param {Gio.File} directory - Directory to create.
+ */
+async function ensureDirectory(directory) {
+    if (!directory) return;
+    try {
+        await directory.make_directory_async(IO_PRIORITY, null);
+    } catch (error) {
+        if (error.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.EXISTS)) return;
+        if (!error.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND)) throw error;
+        await ensureDirectory(directory.get_parent());
+        await ensureDirectory(directory);
+    }
+}
+
+/**
+ * Resolve a destination and retain one backup before the first write.
+ *
+ * @param {string} path - Configured log destination.
+ * @returns {Promise<Gio.File>} Resolved log file.
+ */
+async function prepareFile(path) {
+    let file = Gio.File.new_for_path(
+        resolveLogFilePath(path, { cacheDir: GLib.get_user_cache_dir(), homeDir: GLib.get_home_dir() }),
+    );
+    if (path) {
+        try {
+            const info = await file.query_info_async('standard::type', Gio.FileQueryInfoFlags.NONE, IO_PRIORITY, null);
+            if (info.get_file_type() === Gio.FileType.DIRECTORY) file = file.get_child(DEFAULT_LOG_BASENAME);
+        } catch (error) {
+            if (!error.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND)) throw error;
+        }
+    }
+
+    const parent = file.get_parent();
+    await ensureDirectory(parent);
+    const backup = parent.get_child(`${file.get_basename()}.old`);
+    try {
+        await file.move_async(backup, Gio.FileCopyFlags.OVERWRITE, IO_PRIORITY, null, null);
+    } catch (error) {
+        if (!error.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND)) throw error;
+    }
+    return file;
+}
+
+/** Drain queued lines in order, batching only entries for the same destination. */
+async function drain() {
+    while (pending.length) {
+        const destination = pending[0].target;
+        const batch = [];
+        while (pending[0]?.target === destination && batch.length < MAX_BATCH_LINES) {
+            batch.push(pending.shift().line);
+        }
+        try {
+            destination.file ??= await prepareFile(destination.path);
+            const stream = await destination.file.append_to_async(Gio.FileCreateFlags.NONE, IO_PRIORITY, null);
+            try {
+                await stream.write_all_async(encoder.encode(`${batch.join('\n')}\n`), IO_PRIORITY, null);
+            } finally {
+                await stream.close_async(IO_PRIORITY, null);
+            }
+        } catch (error) {
+            if (error.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND)) destination.file = null;
+            console.error(`${prefix} Could not write debug log (${error.code ?? 'unknown error'}).`);
+        }
+    }
+    if (dropped) {
+        console.warn(`${prefix} Dropped ${dropped} debug log lines while the file writer was busy.`);
+        dropped = 0;
+    }
+}
+
+/**
+ * Emit one sanitized message and queue it for disk if requested.
+ *
+ * @param {string} message - Diagnostic message.
+ * @param {number} severity - Minimum logging severity for this message.
+ */
+function logMessage(message, severity) {
+    if (!debugEnabled || severity < level) return;
+
+    const line = `${new Date().toISOString()} ${LOG_LEVEL_NAMES[severity]} ${prefix} ${sanitizeText(message)}`;
+    if (severity >= LogLevel.WARN) console.error(line);
+    else console.log(line);
+
+    if (!logToFile) return;
+    if (pending.length === MAX_PENDING_LINES) {
+        dropped += 1;
+        return;
+    }
+    pending.push({ target, line });
+    writing ??= drain().finally(() => {
+        writing = null;
     });
 }
 
-/**
- * Ensure log directory exists.
- *
- * @param {string} path - Absolute path
- */
-function ensureLogDirectory(path) {
-    const file = Gio.File.new_for_path(path);
-    const parent = file.get_parent();
-    if (parent && !parent.query_exists(null)) {
-        try {
-            parent.make_directory_with_parents(null);
-        } catch (e) {
-            console.error(`${_prefix} Failed to create log dir: ${e.message}`);
-        }
-    }
-}
-
-/**
- * Rotate log file (keep 1 backup).
- *
- * @param {string} path - Absolute path
- */
-function rotateLogFile(path) {
-    const file = Gio.File.new_for_path(path);
-    if (!file.query_exists(null)) return;
-
-    const oldFile = Gio.File.new_for_path(`${path}.old`);
-    try {
-        if (oldFile.query_exists(null)) oldFile.delete(null);
-        file.move(oldFile, Gio.FileCopyFlags.OVERWRITE, null, null);
-    } catch (e) {
-        console.error(`${_prefix} Failed to rotate log: ${e.message}`);
-    }
-}
-
-/**
- * Initialize log file system (rotate + ensure dir).
- *
- * @param {string} path - Absolute path
- */
-function initLogFile(path) {
-    ensureLogDirectory(path);
-    rotateLogFile(path);
-}
-
-/**
- * Append line to log file.
- *
- * @param {string} path - Absolute path
- * @param {string} line - Text to append
- */
-function appendLogLine(path, line) {
-    try {
-        ensureLogDirectory(path);
-        const file = Gio.File.new_for_path(path);
-        const stream = file.append_to(Gio.FileCreateFlags.NONE, null);
-        stream.write_all(`${line}\n`, null);
-        stream.close(null);
-    } catch (e) {
-        console.error(`${_prefix} Failed to write log: ${e.message}`);
-    }
-}
-
-/**
- * Internal log message handler.
- *
- * @param {string} msg - Message
- * @param {number} level - LogLevel
- */
-function logMessage(msg, level) {
-    // If not debug mode, strictly silence everything unless
-    // Debug is enabled, then log based on loglevel
-    if (!_debug) return;
-
-    if (level < _logLevel) return;
-
-    const timestamp = new Date().toISOString();
-    const levelName = LOG_LEVEL_NAMES[level] || '[UNKNOWN]';
-    const output = `${timestamp} ${levelName} ${_prefix} ${sanitizeText(msg)}`;
-
-    if (level >= LogLevel.WARN) console.error(output);
-    else console.log(output);
-
-    if (_logToFile) {
-        const path = resolveLogFilePath();
-        if (!_logInitialized) {
-            initLogFile(path);
-            _logInitialized = true;
-        }
-        appendLogLine(path, output);
-    }
-}
-
-/**
- *
- * @param {string} msg - Message
- */
+/** @param {string} msg - Debug diagnostic. */
 export function debug(msg) {
     logMessage(msg, LogLevel.DEBUG);
 }
-/**
- *
- * @param {string} msg - Message
- */
+/** @param {string} msg - Informational diagnostic. */
 export function info(msg) {
     logMessage(msg, LogLevel.INFO);
 }
-/**
- *
- * @param {string} msg - Message
- */
+/** @param {string} msg - Warning diagnostic. */
 export function warn(msg) {
     logMessage(msg, LogLevel.WARN);
 }
-/**
- *
- * @param {string} msg - Message
- */
+/** @param {string} msg - Error diagnostic. */
 export function error(msg) {
     logMessage(msg, LogLevel.ERROR);
 }

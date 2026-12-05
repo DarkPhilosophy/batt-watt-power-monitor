@@ -1,276 +1,137 @@
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import Gio from 'gi://Gio';
 import UPower from 'gi://UPowerGlib';
-import { gettext as _ } from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import * as Logger from './logger.js';
-import { MAX_CALLS_PER_SECOND } from './constants.js';
-import { getBatteryCorrection, getPower, getStatus } from './upower.js';
+import { getPower } from './upower.js';
 import { updateCircleIndicatorStatus } from './indicators/circle.js';
 import { cachePowerToggleStyles } from './system.js';
-import { getLabelStyleFromPercentage } from './utils.js';
+import { formatTimeRemaining, formatWatts, getLabelStyleFromPercentage } from './utils.js';
 import { getSettingsSnapshot, getEffectiveBatteryValues } from './settings.js';
 
-// Global tracking for cleanup
-let _originalSync = null;
-let lastOverrideTime = 0;
-let overrideCallCount = 0;
-let batteryCorrection = null;
+let restoreSync = null;
 
 /**
- * Format power value as string with optional decimals.
+ * Enable the sync override for the selected battery.
  *
- * @param {number} power - Power in watts
- * @param {object} settings - GSettings object
- * @returns {string} Formatted power string or empty if near zero
+ * @param {Gio.Settings} settings - Extension preferences.
+ * @param {() => object|null} getBattery - The same source used by the panel icons.
  */
-function formatWatts(power, settings) {
-    // Hide if effectively zero (charging/discharging calculation pending)
-    if (power <= 0.01 && power >= -0.01) return '';
+export function enableSyncOverride(settings, getBattery) {
+    const system = Main.panel?.statusArea?.quickSettings?._system;
+    if (typeof system?._sync !== 'function' || restoreSync) return;
 
-    if (settings && settings.get_boolean('show-decimals')) return Math.abs(power).toFixed(2);
+    const originalSync = system._sync;
+    const hadOwnSync = Object.hasOwn(system, '_sync');
+    const originalLabelStyle = system._percentageLabel?.get_style();
+    let stockIconName = null;
+    let stockIcon = null;
+    let syncing = false;
+    const override = function () {
+        if (syncing) return;
+        syncing = true;
+        try {
+            originalSync.call(this);
+            if (!restoreSync) return;
+            const source = getBattery();
+            const powerToggle = this._systemItem?.powerToggle;
+            if (!source || !powerToggle) return;
 
-    // Default behavior: Round to integer
-    return Math.round(Math.abs(power)).toString();
-}
+            const { device } = source;
+            const { percentage, state } = getEffectiveBatteryValues(device, settings);
+            const snapshot = getSettingsSnapshot(settings);
+            const charging = state === UPower.DeviceState.CHARGING;
+            const discharging = state === UPower.DeviceState.DISCHARGING;
+            const full = state === UPower.DeviceState.FULLY_CHARGED || percentage === 100;
+            const hidden =
+                (snapshot.hideCharging && charging) ||
+                (snapshot.hideFull && full) ||
+                (snapshot.hideIdle && !charging && !discharging);
 
-/**
- * Format remaining time as HH∶MM string.
- *
- * @param {number} seconds - Remaining time in seconds
- * @returns {string|null} Formatted time string or null if invalid
- */
-function formatTimeRemaining(seconds) {
-    if (seconds <= 0) return null;
-
-    const time = Math.round(seconds / 60);
-    if (time <= 0) return null;
-
-    const minutes = time % 60;
-    const hours = Math.floor(time / 60);
-    return _('%d\u2236%02d').format(hours, minutes);
-}
-
-/**
- * Create override function for power toggle sync.
- *
- * @param {object} settings - GSettings object
- * @returns {() => void} Sync override function
- */
-function _powerToggleSyncOverride(settings) {
-    return function () {
-        // Safety check: prevent infinite loops
-        const now = Date.now();
-        if (now - lastOverrideTime < 1000) {
-            overrideCallCount++;
-            if (overrideCallCount > MAX_CALLS_PER_SECOND) {
-                Logger.debug(`SAFETY: Too many calls per second (${overrideCallCount}). Stopping override.`);
-                return false;
-            }
-        } else {
-            overrideCallCount = 0;
-        }
-        lastOverrideTime = now;
-
-        // Only set title, don't touch visibility - that's handled separately
-        if (!this._proxy.IsPresent) return false;
-
-        batteryCorrection = getBatteryCorrection();
-        const effective = getEffectiveBatteryValues(this._proxy, settings);
-        const percentage = `${effective.percentage}%`;
-        const state = effective.state;
-        const status = getStatus(batteryCorrection);
-        const snapshot = getSettingsSnapshot(settings);
-
-        // Visibility Checks (Text Label)
-        let shouldHide = false;
-        const isCharging = state === UPower.DeviceState.CHARGING;
-        // Fully Charged check: strict 100% or state? State is safer.
-        const isFull = state === UPower.DeviceState.FULLY_CHARGED || percentage === '100%';
-        // Idle check: Not Charging and Not Discharging
-        // UPower: 0=Unknown, 1=Charging, 2=Discharging, 3=Empty, 4=Full, 5=Pending Charge, 6=Pending Discharge
-        // We consider "Idle" as anything that isn't actively Charging (1) or Discharging (2).
-        // (Full is handled by hideFull usually, but technically Full is also "Idle" in physics terms.
-        //  User likely wants hideIdle to cover "unplugged but not doing anything" or "unknown"?)
-        //  Let's stick to the same logic as circle.js: status!==1 && status!==2
-        const isIdle = state !== UPower.DeviceState.CHARGING && state !== UPower.DeviceState.DISCHARGING;
-
-        if (snapshot.hideCharging && isCharging) shouldHide = true;
-        if (snapshot.hideFull && isFull) shouldHide = true;
-        if (snapshot.hideIdle && isIdle) shouldHide = true;
-
-        // Build display string
-        const displayParts = [];
-
-        // Add percentage if enabled and circular indicator is off
-        if (snapshot.showPercentageText) displayParts.push(percentage);
-
-        // Add time remaining if enabled
-        if (snapshot.showTimeRemaining) {
-            let seconds = 0;
-            if (state === UPower.DeviceState.CHARGING) seconds = this._proxy.TimeToFull;
-            else if (state === UPower.DeviceState.DISCHARGING) seconds = this._proxy.TimeToEmpty;
-
-            const timeStr = formatTimeRemaining(seconds);
-            if (timeStr) displayParts.push(timeStr);
-        }
-
-        // Add watts if enabled
-        if (snapshot.showWatts) {
-            const power = getPower(batteryCorrection);
-            let wattStr = '';
-            const formattedPower = formatWatts(power, settings);
-
-            if (formattedPower !== '') {
-                if (status.includes('Charging')) wattStr = `+${formattedPower}W`;
-                else if (status.includes('Discharging')) wattStr = `-${formattedPower}W`;
-                else if (status.includes('Unknown')) wattStr = '?';
-                // else if (state === UPower.DeviceState.FULLY_CHARGED) wattStr = '∞'; // Removed as per user request to hide infinite sign
+            const parts = [];
+            if (!hidden) {
+                if (snapshot.showPercentageOutside) parts.push(`${percentage}%`);
+                if (snapshot.showTimeRemaining) {
+                    const seconds = charging
+                        ? (device.time_to_full ?? device.TimeToFull)
+                        : discharging
+                          ? (device.time_to_empty ?? device.TimeToEmpty)
+                          : 0;
+                    const time = formatTimeRemaining(seconds);
+                    if (time) parts.push(time);
+                }
+                if (snapshot.showWatts) {
+                    const watts = Math.abs(getPower(source));
+                    if (watts > 0.01 && (charging || discharging)) {
+                        parts.push(`${charging ? '+' : '-'}${formatWatts(watts, settings)}W`);
+                    }
+                }
+                updateCircleIndicatorStatus(device, settings);
             }
 
-            if (wattStr) displayParts.push(wattStr);
-        }
-
-        // Apply Hiding
-        if (shouldHide) {
-            displayParts.length = 0; // Clear all parts
-            return false;
-        }
-
-        // Keep indicators optimized logic
-        updateCircleIndicatorStatus(this._proxy, settings);
-
-        // Handle fully charged without custom display
-        if (state === UPower.DeviceState.FULLY_CHARGED && displayParts.length === 0) {
-            if (snapshot.showPercentageText && snapshot.showPercentage) {
-                this.title = percentage;
-                return true;
+            const text = parts.join(' ');
+            const style = getLabelStyleFromPercentage(
+                percentage,
+                snapshot.showColoredText,
+                charging,
+                snapshot.textColorSource,
+                snapshot.textCustomColor,
+            );
+            cachePowerToggleStyles(system);
+            const nativeName = device.native_path?.split('/').at(-1);
+            if (
+                snapshot.useStockIcon &&
+                source.sysfsPath &&
+                nativeName === source.sysfsPath.split('/').at(-2) &&
+                this._indicator
+            ) {
+                const bucket = Math.floor(Math.max(0, Math.min(100, percentage)) / 10) * 10;
+                const suffix =
+                    state === UPower.DeviceState.FULLY_CHARGED || (full && charging)
+                        ? '-charged'
+                        : charging
+                          ? '-charging'
+                          : '';
+                const name = `battery-level-${bucket}${suffix}-symbolic`;
+                if (name !== stockIconName) {
+                    stockIcon = new Gio.ThemedIcon({ name, use_default_fallbacks: false });
+                    stockIconName = name;
+                }
+                this._indicator.gicon = stockIcon;
             }
-            return false;
-        }
-
-        // If nothing to display, keep icon visible when enabled
-        if (displayParts.length === 0) {
-            if (snapshot.showPercentageText) {
-                this.title = percentage;
-                return true;
+            powerToggle.title = snapshot.showCircle && text ? ` ${text}` : text;
+            powerToggle.set_style?.(style);
+            powerToggle._title?.set_style?.(style);
+            powerToggle._titleLabel?.set_style?.(style);
+            if (this._percentageLabel) {
+                this._percentageLabel.visible = Boolean(text);
+                this._percentageLabel.set_style(style);
             }
-
-            if (snapshot.showIcon || snapshot.showCircle) {
-                this.title = '';
-                return true;
-            }
-
-            return false;
-        } else {
-            const title = displayParts.join(' ');
-            this.title = snapshot.showCircle ? ` ${title}` : title;
-            return true;
+        } finally {
+            syncing = false;
         }
     };
-}
-
-/**
- * Enable the sync override.
- *
- * @param {object} settings - Styles/settings object.
- */
-export function enableSyncOverride(settings) {
-    const quickSettings = Main.panel?.statusArea?.quickSettings;
-    const system = quickSettings?._system;
-
-    if (!system) {
-        Logger.warn('System indicator not found, cannot override _sync');
-        return;
-    }
-
-    const proto = Object.getPrototypeOf(system);
-    if (!proto || typeof proto._sync !== 'function') {
-        Logger.warn('System sync function not available, skipping override');
-        return;
-    }
-    if (proto._syncOrig) {
-        disableSyncOverride();
-    }
-
-    _originalSync = proto._sync;
-
-    // The Override
-    proto._sync = function () {
-        // Call original
-        if (_originalSync) {
-            _originalSync.call(this);
+    system._sync = override;
+    restoreSync = () => {
+        if (system._sync === override) {
+            if (hadOwnSync) system._sync = originalSync;
+            else delete system._sync;
         }
-
-        // Helper Logic
-        const powerToggle = this._systemItem?.powerToggle;
-        if (!powerToggle || !settings) return;
-
-        cachePowerToggleStyles(quickSettings?._system);
-        const overrideFunc = _powerToggleSyncOverride(settings);
-        const hasOverride = overrideFunc.call(powerToggle);
-
-        // Visibility Logic (from original extension.js override block)
-        const snapshot = getSettingsSnapshot(settings); // Re-get for visibility logic
-
-        // Logic from line 2392 of original
-        const showLabelText =
-            (snapshot.showPercentageOutside && snapshot.showPercentage) ||
-            snapshot.showTimeRemaining ||
-            snapshot.showWatts;
-
-        // Re-implementing lines 2392-2417 of original extension.js
-        const effective = getEffectiveBatteryValues(this._proxy ?? powerToggle?._proxy, settings);
-        const labelStyle = getLabelStyleFromPercentage(
-            effective.percentage,
-            snapshot.showColoredText,
-            effective.state === UPower.DeviceState.CHARGING,
-            snapshot.textColorSource,
-            snapshot.textCustomColor,
-        );
-
-        // Removed local targeting logic as it was flaky.
-        // const stockIcon = this._icon || this._indicator?._icon;
-        // if (stockIcon) { ... }
-
-        if (powerToggle?.set_style) powerToggle.set_style(labelStyle);
-
-        powerToggle?._title?.set_style?.(labelStyle);
-        powerToggle?._titleLabel?.set_style?.(labelStyle);
-
-        if (this._percentageLabel) {
-            this._percentageLabel.visible = showLabelText && hasOverride;
-            this._percentageLabel.set_style(labelStyle);
-        }
-
-        // Also ensure indicators are updated?
-        // Original did: updateCircleIndicatorStatus(this._proxy, settings); inside sync?
-        // Yes, in _powerToggleSyncOverride.
+        system._systemItem?.powerToggle?._sync?.();
+        originalSync.call(system);
+        system._percentageLabel?.set_style(originalLabelStyle ?? null);
     };
-
     Logger.info('Enabled Sync Override (from sync.js)');
 }
 
-/**
- * Disable the sync override.
- */
+/** Restore the native power label and stop applying the custom sync logic. */
 export function disableSyncOverride() {
-    const system = Main.panel.statusArea.quickSettings?._system;
-    if (system && _originalSync) {
-        const proto = Object.getPrototypeOf(system);
-        proto._sync = _originalSync;
-        _originalSync = null;
-        Logger.info('Disabled Sync Override');
-    }
+    const restore = restoreSync;
+    restoreSync = null;
+    restore?.();
 }
 
-/**
- * Force a sync update immediately.
- * usage: called when settings change to ensure instant UI update.
- */
+/** Refresh the panel and Quick Settings power label immediately. */
 export function forceSync() {
-    const system = Main.panel.statusArea.quickSettings?._system;
-    if (system && system._sync) {
-        system._sync();
-        Logger.debug('Forced synchronous update via _sync');
-    }
+    Main.panel?.statusArea?.quickSettings?._system?._sync?.();
 }

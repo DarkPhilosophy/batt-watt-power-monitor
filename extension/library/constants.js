@@ -4,7 +4,6 @@ export const BATTERIES = {
     BAT2: '/sys/class/power_supply/BAT2/',
 };
 
-export const MAX_CALLS_PER_SECOND = 10;
 export const CACHE_AGE_MS = 5 * 60 * 1000;
 export const PURGE_INTERVAL_MS = 60 * 1000;
 export const CACHE_MAX_ENTRIES = 64;

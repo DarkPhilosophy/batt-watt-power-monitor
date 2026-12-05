@@ -1,5 +1,3 @@
-import UPower from 'gi://UPowerGlib';
-
 /**
  * Clamp a value between 0 and 1.
  *
@@ -41,18 +39,6 @@ export function formatTimeRemaining(seconds) {
 export function formatWatts(watts, settings) {
     const decimals = settings?.get_boolean('show-decimals') ? 2 : 0;
     return watts.toFixed(decimals);
-}
-
-/**
- * Determine if battery state indicates charging.
- *
- * @param {object} proxy - UPower proxy object.
- * @param {string} status - String status from sysfs.
- * @returns {boolean} True if charging.
- */
-export function isChargingState(proxy, status) {
-    const state = proxy.state ?? proxy.State;
-    return state === UPower.DeviceState.CHARGING || status === 'Charging';
 }
 
 /**

@@ -1,5 +1,16 @@
 # Changelog
 
+## v24 (2026-12-04) - GNOME 51 SUPPORT, SAFE MIGRATION & ASYNC LOGGING
+
+- **GNOME Shell 51**: Add support for the GNOME 51 series. When Quick Settings is not ready at login, the panel override is installed on the next regular refresh (#12). Automatic selection uses UPower's composite battery when available.
+- **Settings migration**: Upgrade saved preferences in one GSettings transaction without launching `dconf` from GNOME Shell. Existing values in the new keys take precedence.
+- **Preferences**: Keep the six-page sidebar and its icons. Fix the GNOME 51 page-ownership error ("Extension did not provide any UI") and the error raised when closing the window.
+- **Panel text**: Watts appear only while charging or discharging; the `?` shown for an unknown state is gone. While a hide option is active, the Quick Settings title is cleared instead of keeping stale text.
+- **Packaging**: Stop the build on Shexli findings, including warnings.
+- **Battery selection**: Use one UPower device for percentage, remaining time and watts, with a matching sysfs fallback and automatic selection when the chosen pack is unavailable.
+- **Debug logging**: Batch file writes asynchronously, preserving redaction, order and the previous log backup.
+- **Build and release**: Make ZIPs reproducible without modifying sources. Validate pull requests read-only and publish only from matching release tags.
+
 ## v23 (2026-07-20) - SETTINGS MIGRATION, POWER FIX & TEST SUITE
 
 > **RELIABILITY, IDIOMATIC CLEANUP & TEST COVERAGE**

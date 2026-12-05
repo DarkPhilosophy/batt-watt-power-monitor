@@ -35,17 +35,19 @@ This project follows the [Contributor Covenant](https://www.contributor-covenant
 ### Prerequisites
 
 - GNOME Shell 45+
-- Node.js 18+
+- Node.js 24 and npm
 - Git
 - glib-compile-schemas (glib2)
+- GJS and the UPower GObject introspection bindings for `npm run test:gjs`
+- Python 3.13, `zip` and `unzip` for packaging
 
 ### Setup
 
 ```bash
 git clone https://github.com/DarkPhilosophy/batt-watt-power-monitor.git
 cd batt-watt-power-monitor
-npm install  # Installs ESLint 9+ and dependencies
-./build.sh   # Builds, lints, and installs locally
+npm ci       # Installs the locked development dependencies
+npm run package  # Builds and checks the EGO ZIP without installing it
 ```
 
 ### Workflow
@@ -54,7 +56,7 @@ npm install  # Installs ESLint 9+ and dependencies
 2. **Linting**: We use **ESLint 9** with Flat Config (`eslint.config.mjs`). Run `npm run lint` frequently.
 3. **Validation**: The project enforces strict file structure via `.build-schema.json`. New files must be added to this schema or the build will fail.
 4. Update `/.github/CHANGELOG.md` for user-facing changes.
-5. Run `./build.sh` to sync versions, validate schema, lint, and build.
+5. Run `npm run lint`, `npm test`, `npm run test:gjs` and `npm run package`. Use `./build.sh` only when you want to install into the active GNOME session.
 6. Commit: `git commit -m "feat: add feature"`
 7. Push: `git push origin feature/your-feature`
 8. Open a Pull Request
@@ -70,7 +72,13 @@ npm install  # Installs ESLint 9+ and dependencies
 ## Testing
 
 - Manual: build and verify in GNOME Shell
-- Continuous Integration: GitHub Actions will auto-lint and build your PR.
+- GitHub Actions validates pull requests and builds a ZIP artifact without writing back to the branch.
+
+## Packaging and Releases
+
+`npm run package` reads the version from `package.json`, stages the generated files, and runs Shexli before writing the ZIP. `PACKAGE_OUT` can point to a different output file. The packaging script provisions the pinned scanner with Python 3.13, or accepts an existing `SHEXLI_BIN`.
+
+GitHub publishes only a version tag that matches the major version in `package.json` and points to a commit on `main`. The release uses the ZIP from the same validation run and the corresponding versioned changelog section; push or pull request checks do not publish or edit releases.
 
 ## Documentation
 

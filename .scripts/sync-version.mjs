@@ -7,19 +7,43 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_DIR = path.resolve(__dirname, '..');
 const PACKAGE_JSON_PATH = path.join(PROJECT_DIR, 'package.json');
 const PACKAGE_LOCK_PATH = path.join(PROJECT_DIR, 'package-lock.json');
-const METADATA_PATH = path.join(PROJECT_DIR, 'extension', 'metadata.json');
 const VERSION_FILE_PATH = path.join(PROJECT_DIR, 'VERSION');
-const PREFS_PATH = path.join(PROJECT_DIR, 'extension', 'prefs.js');
 const CHANGELOG_PATH = path.join(PROJECT_DIR, '.github', 'CHANGELOG.md');
 const README_PATH = path.join(PROJECT_DIR, '.github', 'README.md');
 import syncGnomeBadge from './sync-gnome-badge.mjs';
+
+function syncExtensionFiles(directory, version, changelog) {
+    const metadataPath = path.join(directory, 'metadata.json');
+    const prefsPath = path.join(directory, 'prefs.js');
+    const metadata = JSON.parse(fs.readFileSync(metadataPath, 'utf8'));
+    metadata.version = Number(version);
+    metadata['version-name'] = version;
+    fs.writeFileSync(metadataPath, `${JSON.stringify(metadata, null, 2)}\n`);
+
+    const text = extractChangelogForVersion(changelog, version);
+    if (!text) return;
+    const escaped = text.replaceAll('\\', '\\\\').replaceAll('`', '\\`').replaceAll('${', '\\${');
+    const prefs = fs.readFileSync(prefsPath, 'utf8');
+    const block = /^const CHANGELOG = `(?:\\[\s\S]|[^\\`])*`;$/m;
+    if (!block.test(prefs)) throw new Error('Missing CHANGELOG constant in preferences');
+    fs.writeFileSync(
+        prefsPath,
+        prefs.replace(block, () => `const CHANGELOG = \`${escaped}\`;`),
+    );
+}
+
+export function packageVersion(pkg) {
+    const major = pkg.version.split('.')[0];
+    if (!/^[1-9]\d*$/.test(major)) throw new Error('Expected a positive major version in package.json');
+    return major;
+}
 
 function syncVersion() {
     try {
         // Read source of truth: package.json
         console.log('Reading package.json...');
         const pkg = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, 'utf8'));
-        const newVersion = pkg.version.split('.')[0]; // Major version as the extension version
+        const newVersion = packageVersion(pkg);
         const repoUrl = pkg.url || pkg.repository?.url?.replace(/^git\+/, '').replace(/\.git$/, '') || null;
         console.log(`Detected version: ${newVersion}`);
 
@@ -50,39 +74,10 @@ function syncVersion() {
         console.log('Updating VERSION file...');
         fs.writeFileSync(VERSION_FILE_PATH, `${newVersion}\n`);
 
-        // Update metadata.json
-        console.log('Updating extension/metadata.json...');
-        const meta = JSON.parse(fs.readFileSync(METADATA_PATH, 'utf8'));
-        meta.version = parseInt(newVersion, 10);
-        meta['version-name'] = newVersion;
-        fs.writeFileSync(METADATA_PATH, `${JSON.stringify(meta, null, 2)}\n`);
-
-        // Update prefs.js - Update CHANGELOG constant (BUILD_DATE/BUILD_ID are injected by build.sh)
-        console.log('Updating extension/prefs.js...');
-        let prefsContent = fs.readFileSync(PREFS_PATH, 'utf8');
+        const changelogMd = fs.readFileSync(CHANGELOG_PATH, 'utf8');
+        syncExtensionFiles(path.join(PROJECT_DIR, 'extension'), newVersion, changelogMd);
 
         try {
-            const changelogMd = fs.readFileSync(CHANGELOG_PATH, 'utf8');
-            const changelogText = extractChangelogForVersion(changelogMd, newVersion);
-            if (changelogText) {
-                const changelogBlock = `const CHANGELOG = \`${changelogText}\`;`;
-                const changelogRegex = /const CHANGELOG = [\s\S]*?;\n/;
-                if (changelogRegex.test(prefsContent)) {
-                    prefsContent = prefsContent.replace(changelogRegex, `${changelogBlock}\n`);
-                    fs.writeFileSync(PREFS_PATH, prefsContent);
-                    console.log('✅ Updated CHANGELOG in prefs.js');
-                } else {
-                    console.log('ℹ️  No CHANGELOG constant found in prefs.js, skipping');
-                }
-            } else {
-                console.log(`ℹ️  No changelog section found for v${newVersion}`);
-            }
-        } catch (error) {
-            console.log(`ℹ️  Failed to update changelog in prefs.js: ${error.message}`);
-        }
-
-        try {
-            const changelogMd = fs.readFileSync(CHANGELOG_PATH, 'utf8');
             const entries = extractChangelogEntries(changelogMd, newVersion);
             if (entries.length > 0) {
                 const latestBlock = `<!-- LATEST-VERSION-START -->
@@ -126,7 +121,23 @@ ${entries.join('\n')}
 }
 
 if (path.resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
-    syncVersion();
+    if (process.argv[2] === '--package-stage') {
+        const pkg = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, 'utf8'));
+        const changelog = fs.readFileSync(CHANGELOG_PATH, 'utf8');
+        syncExtensionFiles(process.argv[3], packageVersion(pkg), changelog);
+    } else {
+        syncVersion();
+    }
+}
+
+function findVersionSection(markdown, version) {
+    const heading = [...markdown.matchAll(/^## v(\d+)(?=[ \t]|$).*$/gm)].find(match => match[1] === String(version));
+    if (!heading) return null;
+    const body = markdown.slice(heading.index + heading[0].length).split(/^## /m, 1)[0];
+    return {
+        heading: heading[0],
+        lines: body.split(/\r?\n/),
+    };
 }
 
 /**
@@ -137,23 +148,16 @@ if (path.resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
  * @returns {string} Formatted changelog text
  */
 function extractChangelogForVersion(markdown, version) {
-    const header = `## v${version}`;
-    const start = markdown.indexOf(header);
-    if (start === -1) return '';
-
-    const afterHeader = markdown.slice(start + header.length);
-    const nextHeaderIndex = afterHeader.search(/\n## v\d+/);
-    const section = nextHeaderIndex === -1 ? afterHeader : afterHeader.slice(0, nextHeaderIndex);
-    const lines = section.split('\n');
+    const section = findVersionSection(markdown, version);
+    if (!section) return '';
     const entries = [];
 
     // Capture the header line (e.g. "SYNCHRONOUS, VISUALS & CLEANUP")
-    const headerLine = markdown.slice(markdown.indexOf(header), markdown.indexOf('\n', markdown.indexOf(header)));
-    const headerText = headerLine.replace(/^##\s*v\d+(\s*\(.*?\))?\s*-\s*/, '').trim();
+    const headerText = section.heading.replace(/^##\s*v\d+(\s*\(.*?\))?\s*-\s*/, '').trim();
 
     if (headerText) entries.push(headerText.toUpperCase());
 
-    for (const line of lines) {
+    for (const line of section.lines) {
         // Allow indented bullets AND blockquotes
         if (!/^\s*[-*]/.test(line) && !/^\s*>/.test(line)) continue;
 
@@ -189,21 +193,5 @@ function extractChangelogForVersion(markdown, version) {
  */
 
 export function extractChangelogEntries(markdown, version) {
-    const header = `## v${version}`;
-    const start = markdown.indexOf(header);
-    if (start === -1) return [];
-
-    const afterHeader = markdown.slice(start + header.length);
-    const nextHeaderIndex = afterHeader.search(/\n## v\d+/);
-    const section = nextHeaderIndex === -1 ? afterHeader : afterHeader.slice(0, nextHeaderIndex);
-    const lines = section.split('\n');
-    const entries = [];
-
-    for (const line of lines) {
-        // Allow indented bullets
-        if (!/^\s*-/.test(line)) continue;
-        entries.push(line);
-    }
-
-    return entries;
+    return findVersionSection(markdown, version)?.lines.filter(line => /^\s*-\s/.test(line)) ?? [];
 }

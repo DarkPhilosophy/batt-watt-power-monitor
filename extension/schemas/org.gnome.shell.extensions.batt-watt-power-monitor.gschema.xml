@@ -193,5 +193,30 @@
       <summary>Internal settings migration version</summary>
       <description>Tracks one-time settings migrations. Do not edit manually.</description>
     </key>
+    <!-- Compatibility keys for v22 upgrades only. Keep them in this schema so
+         the migration can copy and clear user values in one transaction. -->
+    <key type="b" name="showicon"><default>true</default></key>
+    <key type="i" name="batterysize"><range min="25" max="50"/><default>34</default></key>
+    <key type="i" name="batteryheight"><range min="25" max="50"/><default>40</default></key>
+    <key type="b" name="showpercentageoutside"><default>false</default></key>
+    <key type="b" name="timeremaining"><default>true</default></key>
+    <key type="b" name="hidecharging"><default>false</default></key>
+    <key type="b" name="hidefull"><default>false</default></key>
+    <key type="b" name="hideidle"><default>false</default></key>
+    <key type="b" name="showwatts"><default>true</default></key>
+    <key type="b" name="showdecimals"><default>false</default></key>
+    <key type="b" name="showcolored"><default>true</default></key>
+    <key type="b" name="showcoloredtext"><default>true</default></key>
+    <key type="b" name="textstroke"><default>true</default></key>
+    <key type="b" name="usecircleindicator"><default>false</default></key>
+    <key type="i" name="circlesize"><range min="25" max="50"/><default>36</default></key>
+    <key type="b" name="forcebolt"><default>false</default></key>
+    <key type="b" name="fakecharging"><default>false</default></key>
+    <key type="b" name="fakedischarging"><default>false</default></key>
+    <key type="i" name="fakechargemin"><range min="0" max="100"/><default>20</default></key>
+    <key type="i" name="fakechargemax"><range min="0" max="100"/><default>80</default></key>
+    <key type="i" name="loglevel"><default>1</default></key>
+    <key type="b" name="logtofile"><default>true</default></key>
+    <key type="s" name="logfilepath"><default>''</default></key>
   </schema>
 </schemalist>
