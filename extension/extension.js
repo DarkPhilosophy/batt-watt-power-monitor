@@ -74,13 +74,11 @@ export default class BatteryPowerMonitor extends Extension {
         this._upClient = UPower.Client.new_full(null);
         this._displayDevice = this._upClient?.get_display_device() ?? null;
         if (this._upClient) {
-            const listBatteries = () =>
-                (this._upClient.get_devices() ?? []).filter(device => device.kind === UPower.DeviceKind.BATTERY);
             const refreshDevices = () => {
-                this._batteryDevices = listBatteries();
+                this._batteryDevices = this._listBatteries();
                 updateUI();
             };
-            this._batteryDevices = listBatteries();
+            this._batteryDevices = this._listBatteries();
             this._upSignalId = this._upClient.connect('device-added', refreshDevices);
             this._upSignalId2 = this._upClient.connect('device-removed', refreshDevices);
         }
@@ -148,6 +146,11 @@ export default class BatteryPowerMonitor extends Extension {
         }
     }
 
+    /** @returns {object[]|null} Physical batteries, or null when UPower could not list devices. */
+    _listBatteries() {
+        return this._upClient?.get_devices()?.filter(device => device.kind === UPower.DeviceKind.BATTERY) ?? null;
+    }
+
     _getBattery() {
         const quickSettings = Main.panel?.statusArea?.quickSettings;
         const powerToggleProxy = quickSettings?._system?._systemItem?.powerToggle?._proxy;
@@ -155,7 +158,7 @@ export default class BatteryPowerMonitor extends Extension {
         return selectBatterySource(
             this._settings.get_int('battery'),
             this._displayDevice?.kind === UPower.DeviceKind.BATTERY ? this._displayDevice : null,
-            this._batteryDevices ?? [],
+            (this._batteryDevices ??= this._listBatteries()) ?? [],
             powerToggleProxy,
         );
     }

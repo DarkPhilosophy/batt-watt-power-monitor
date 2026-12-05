@@ -22,7 +22,7 @@ const RECENT_LOG_LINE_LIMIT = 80;
 const CHANGELOG = `
 GNOME 51 SUPPORT, SAFE MIGRATION & ASYNC LOGGING
 
-GNOME Shell 51: Add support for the GNOME 51 series. When Quick Settings is not ready at login, the panel override is installed on the next regular refresh (#12). Automatic selection uses UPower's composite battery when available.
+GNOME Shell 51: Add support for the GNOME 51 series. When Quick Settings is not ready at login, the panel override is installed on the next regular refresh (#12). Automatic selection uses the only battery directly, or UPower's composite battery when there are several. The stock icon follows the selected battery, including GNOME's plugged-in glyph.
 
 Settings migration: Upgrade saved preferences in one GSettings transaction without launching dconf from GNOME Shell. Existing values in the new keys take precedence.
 

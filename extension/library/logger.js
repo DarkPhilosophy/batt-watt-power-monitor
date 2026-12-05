@@ -8,9 +8,7 @@ import { DEFAULT_LOG_BASENAME, resolveLogFilePath } from './logging-model.js';
 for (const method of ['query_info_async', 'make_directory_async', 'move_async', 'append_to_async']) {
     Gio._promisify(Gio.File.prototype, method);
 }
-for (const method of ['write_all_async', 'close_async']) {
-    Gio._promisify(Gio.OutputStream.prototype, method);
-}
+Gio._promisify(Gio.OutputStream.prototype, 'splice_async');
 
 export const LogLevel = {
     VERBOSE: 0,
@@ -110,7 +108,9 @@ async function prepareFile(path) {
     try {
         await file.move_async(backup, Gio.FileCopyFlags.OVERWRITE, IO_PRIORITY, null, null);
     } catch (error) {
-        if (!error.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND)) throw error;
+        // A failed rotation must not stop logging; keep appending to the current file.
+        if (!error.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND))
+            console.warn(`${prefix} Could not rotate debug log (${error.code ?? 'unknown error'}).`);
     }
     return file;
 }
@@ -126,11 +126,16 @@ async function drain() {
         try {
             destination.file ??= await prepareFile(destination.path);
             const stream = await destination.file.append_to_async(Gio.FileCreateFlags.NONE, IO_PRIORITY, null);
-            try {
-                await stream.write_all_async(encoder.encode(`${batch.join('\n')}\n`), IO_PRIORITY, null);
-            } finally {
-                await stream.close_async(IO_PRIORITY, null);
-            }
+            // GBytes owns a copy: a temporary JS buffer passed to write_all_async can be collected mid-write.
+            const source = Gio.MemoryInputStream.new_from_bytes(
+                new GLib.Bytes(encoder.encode(`${batch.join('\n')}\n`)),
+            );
+            await stream.splice_async(
+                source,
+                Gio.OutputStreamSpliceFlags.CLOSE_SOURCE | Gio.OutputStreamSpliceFlags.CLOSE_TARGET,
+                IO_PRIORITY,
+                null,
+            );
         } catch (error) {
             if (error.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND)) destination.file = null;
             console.error(`${prefix} Could not write debug log (${error.code ?? 'unknown error'}).`);
@@ -140,6 +145,20 @@ async function drain() {
         console.warn(`${prefix} Dropped ${dropped} debug log lines while the file writer was busy.`);
         dropped = 0;
     }
+}
+
+/**
+ * Start the writer, and restart it when lines arrived after its last check. The returned promise also
+ * covers a restart, so `stop()` waits for every line accepted before it was called.
+ *
+ * @returns {Promise<void>} Completion of queued writes.
+ */
+function startWriter() {
+    writing ??= drain().finally(() => {
+        writing = null;
+        return pending.length ? startWriter() : undefined;
+    });
+    return writing;
 }
 
 /**
@@ -161,9 +180,7 @@ function logMessage(message, severity) {
         return;
     }
     pending.push({ target, line });
-    writing ??= drain().finally(() => {
-        writing = null;
-    });
+    startWriter();
 }
 
 /** @param {string} msg - Debug diagnostic. */

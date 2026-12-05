@@ -48,17 +48,18 @@ test('a specific battery keeps its own telemetry and kernel fallback regardless 
     });
 });
 
-test('automatic selection uses the composite without borrowing one pack’s wattage', () => {
+test('automatic selection uses the composite for several packs, and the only pack otherwise', () => {
     assert.deepEqual(selectBatterySource(0, composite, [bat0, bat1]), { device: composite, sysfsPath: null });
+    // The single pack keeps its sysfs status link, so UPower UNKNOWN can still fall back to kernel Charging.
     assert.deepEqual(selectBatterySource(0, composite, [bat0]), {
-        device: composite,
+        device: bat0,
         sysfsPath: '/sys/class/power_supply/BAT0/',
     });
 });
 
 test('unavailable choices fall back to automatic, skipping absent devices', () => {
     assert.deepEqual(selectBatterySource(2, composite, [bat0, { ...bat1, is_present: false }]), {
-        device: composite,
+        device: bat0,
         sysfsPath: '/sys/class/power_supply/BAT0/',
     });
     assert.equal(selectBatterySource(0, null, []), null);

@@ -24,7 +24,9 @@ export function selectBatterySource(choice, composite, devices, fallback = null)
         count += 1;
     }
 
-    if (composite?.is_present) return { device: composite, sysfsPath: count === 1 ? first.sysfsPath : null };
+    // With one battery the composite reports the same values, so use the battery and keep its sysfs link.
+    if (count === 1) return first;
+    if (composite?.is_present) return { device: composite, sysfsPath: null };
     return first ?? (fallback?.IsPresent ? { device: fallback, sysfsPath: null } : null);
 }
 

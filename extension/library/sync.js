@@ -78,21 +78,19 @@ export function enableSyncOverride(settings, getBattery) {
                 snapshot.textCustomColor,
             );
             cachePowerToggleStyles(system);
-            const nativeName = device.native_path?.split('/').at(-1);
-            if (
-                snapshot.useStockIcon &&
-                source.sysfsPath &&
-                nativeName === source.sysfsPath.split('/').at(-2) &&
-                this._indicator
-            ) {
-                const bucket = Math.floor(Math.max(0, Math.min(100, percentage)) / 10) * 10;
-                const suffix =
-                    state === UPower.DeviceState.FULLY_CHARGED || (full && charging)
-                        ? '-charged'
-                        : charging
-                          ? '-charging'
-                          : '';
-                const name = `battery-level-${bucket}${suffix}-symbolic`;
+            if (snapshot.useStockIcon && this._indicator) {
+                // Same glyph rules as GNOME's power toggle, applied to the selected battery.
+                const fillLevel = 10 * Math.floor(percentage / 10);
+                const suffix = charging
+                    ? '-charging'
+                    : state === UPower.DeviceState.PENDING_CHARGE &&
+                        (device.charge_threshold_enabled ?? device.ChargeThresholdEnabled)
+                      ? '-plugged-in'
+                      : '';
+                const name =
+                    state === UPower.DeviceState.FULLY_CHARGED || (charging && fillLevel === 100)
+                        ? 'battery-level-100-charged-symbolic'
+                        : `battery-level-${fillLevel}${suffix}-symbolic`;
                 if (name !== stockIconName) {
                     stockIcon = new Gio.ThemedIcon({ name, use_default_fallbacks: false });
                     stockIconName = name;
