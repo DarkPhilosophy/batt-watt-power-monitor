@@ -10,47 +10,6 @@ import { fileURLToPath } from 'node:url';
 // structure.test.mjs approach: read source as text and assert on it.
 const HERE = dirname(fileURLToPath(import.meta.url));
 const read = rel => readFileSync(join(HERE, rel), 'utf8');
-const SCHEMA = '../extension/schemas/org.gnome.shell.extensions.batt-watt-power-monitor.gschema.xml';
-
-test('schema is kebab-case only, no legacy flat keys remain', () => {
-    const schema = read(SCHEMA);
-    const legacy = [
-        'showicon',
-        'batterysize',
-        'batteryheight',
-        'showpercentageoutside',
-        'timeremaining',
-        'hidecharging',
-        'usecircleindicator',
-        'circlesize',
-        'forcebolt',
-        'fakecharging',
-        'loglevel',
-        'logtofile',
-        'logfilepath',
-    ];
-    for (const key of legacy) assert.ok(!schema.includes(`name="${key}"`), `legacy flat key still in schema: ${key}`);
-
-    const kebab = [
-        'show-icon',
-        'battery-size',
-        'use-circle-indicator',
-        'circle-size',
-        'log-level',
-        'log-to-file',
-        'log-file-path',
-        'settings-version',
-    ];
-    for (const key of kebab) assert.ok(schema.includes(`name="${key}"`), `missing kebab key: ${key}`);
-});
-
-test('extension migrates legacy dconf keys once, then deletes them', () => {
-    const ext = read('../extension/extension.js');
-    assert.match(ext, /_migrateSettings\(\)/);
-    assert.match(ext, /get_int\('settings-version'\)/);
-    assert.match(ext, /dconf reset/); // legacy keys removed only after a successful copy
-    assert.match(ext, /set_int\('settings-version', 1\)/);
-});
 
 test('preferences read version from metadata and never hardcode build info', () => {
     const prefs = read('../extension/prefs.js');

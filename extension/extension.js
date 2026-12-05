@@ -6,7 +6,8 @@ import { Extension, gettext as _ } from 'resource:///org/gnome/shell/extensions/
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import * as Logger from './library/logger.js';
-import { resetBatteryCorrection } from './library/upower.js';
+import { selectBatterySource } from './library/power-model.js';
+import { migrateSettings } from './library/settings-migration.js';
 import {
     ensureCircleIndicator,
     destroyCircleIndicator,
@@ -30,17 +31,13 @@ import {
     setStockBatteryStyle,
 } from './library/system.js';
 import { enableSyncOverride, disableSyncOverride, forceSync } from './library/sync.js';
-import { restoreLabel } from './library/label.js';
 import { clearSvgCache, purgeSvgCache } from './library/drawing.js';
-
-let updateUI;
 
 export default class BatteryPowerMonitor extends Extension {
     enable() {
         this._settings = this.getSettings();
 
-        // One-time migration of legacy flat setting keys to kebab-case
-        this._migrateSettings();
+        migrateSettings(this._settings);
 
         // Initialize Logger
         Logger.init('Batt-Watt Power Monitor');
@@ -48,11 +45,7 @@ export default class BatteryPowerMonitor extends Extension {
 
         Logger.info('Enabling Batt-Watt Power Monitor...');
 
-        // Initialize queue function (debouncer)
-        updateUI = () => {
-            if (!this._settings) return;
-            this._updateBatteryVisibility();
-        };
+        const updateUI = () => this._updateBatteryVisibility();
 
         this._settingsSignalId = this._settings.connect('changed', (_settings, key) => {
             Logger.debug('Settings changed');
@@ -66,9 +59,6 @@ export default class BatteryPowerMonitor extends Extension {
             updateUI();
         });
 
-        // Initial setup
-        this._updateBatteryVisibility();
-
         // Refresh interval
         const refreshInterval = this._settings.get_int('interval') || 3;
         this._updateInterval(refreshInterval);
@@ -81,93 +71,21 @@ export default class BatteryPowerMonitor extends Extension {
             updateUI();
         });
 
-        // Monitor connection handling via UPower events (handled by _sync override mostly,
-        // but keeping UPower client for signal safety and device info)
         this._upClient = UPower.Client.new_full(null);
-        this._upSignalId = this._upClient.connect('device-added', () => {
-            resetBatteryCorrection();
-            updateUI();
-        });
-        this._upSignalId2 = this._upClient.connect('device-removed', () => {
-            updateUI();
-        });
-
-        // OVERRIDE GNOME SYSTEM INDICATOR SYNC (via sync.js)
-        enableSyncOverride(this._settings, this.path);
-
-        Logger.info('Batt-Watt enabled.');
-    }
-
-    _migrateSettings() {
-        const settings = this._settings;
-        if (settings.get_int('settings-version') >= 1) return;
-
-        // The legacy flat keys were removed from the schema, so their stored
-        // values can only be read straight from dconf. For each one we copy the
-        // value into the new kebab-case key and then delete the legacy key from
-        // dconf. Deletion happens ONLY after a successful copy. [old, new, type]
-        const base = '/org/gnome/shell/extensions/batt-watt-power-monitor/';
-        const renames = [
-            ['showicon', 'show-icon', 'b'],
-            ['batterysize', 'battery-size', 'i'],
-            ['batteryheight', 'battery-height', 'i'],
-            ['showpercentageoutside', 'show-percentage-outside', 'b'],
-            ['timeremaining', 'time-remaining', 'b'],
-            ['hidecharging', 'hide-charging', 'b'],
-            ['hidefull', 'hide-full', 'b'],
-            ['hideidle', 'hide-idle', 'b'],
-            ['showwatts', 'show-watts', 'b'],
-            ['showdecimals', 'show-decimals', 'b'],
-            ['showcolored', 'show-colored', 'b'],
-            ['showcoloredtext', 'show-colored-text', 'b'],
-            ['textstroke', 'text-stroke', 'b'],
-            ['usecircleindicator', 'use-circle-indicator', 'b'],
-            ['circlesize', 'circle-size', 'i'],
-            ['forcebolt', 'force-bolt', 'b'],
-            ['fakecharging', 'fake-charging', 'b'],
-            ['fakedischarging', 'fake-discharging', 'b'],
-            ['fakechargemin', 'fake-charge-min', 'i'],
-            ['fakechargemax', 'fake-charge-max', 'i'],
-            ['loglevel', 'log-level', 'i'],
-            ['logtofile', 'log-to-file', 'b'],
-            ['logfilepath', 'log-file-path', 's'],
-        ];
-
-        let migrated = 0;
-        for (const [oldKey, newKey, vtype] of renames) {
-            let raw;
-            try {
-                const [ok, stdout] = GLib.spawn_command_line_sync(`dconf read ${base}${oldKey}`);
-                if (!ok) continue;
-                raw = new TextDecoder().decode(stdout).trim();
-            } catch (error) {
-                Logger.warn(`Migration read failed for ${oldKey}: ${error.message}`);
-                continue;
-            }
-            if (!raw) continue; // never customized by the user
-
-            try {
-                const value = GLib.Variant.parse(new GLib.VariantType(vtype), raw, null, null).unpack();
-                if (vtype === 'b') settings.set_boolean(newKey, value);
-                else if (vtype === 'i') settings.set_int(newKey, value);
-                else settings.set_string(newKey, value);
-            } catch (error) {
-                // Copy failed -> keep the legacy value untouched, do NOT delete it.
-                Logger.warn(`Migration parse failed for ${oldKey}=${raw}: ${error.message}`);
-                continue;
-            }
-
-            // Value carried over -> remove the legacy key from dconf entirely.
-            try {
-                GLib.spawn_command_line_sync(`dconf reset ${base}${oldKey}`);
-                migrated += 1;
-            } catch (error) {
-                Logger.warn(`Migration cleanup failed for ${oldKey}: ${error.message}`);
-            }
+        this._displayDevice = this._upClient?.get_display_device() ?? null;
+        if (this._upClient) {
+            const refreshDevices = () => {
+                this._batteryDevices = this._listBatteries();
+                updateUI();
+            };
+            this._batteryDevices = this._listBatteries();
+            this._upSignalId = this._upClient.connect('device-added', refreshDevices);
+            this._upSignalId2 = this._upClient.connect('device-removed', refreshDevices);
         }
 
-        settings.set_int('settings-version', 1);
-        if (migrated > 0) Logger.info(`Migrated ${migrated} legacy setting(s) from dconf to kebab-case.`);
+        updateUI();
+
+        Logger.info('Batt-Watt enabled.');
     }
 
     disable() {
@@ -181,7 +99,6 @@ export default class BatteryPowerMonitor extends Extension {
         }
 
         this._settings = null;
-        updateUI = null;
 
         if (this._timeoutId) {
             GLib.source_remove(this._timeoutId);
@@ -199,6 +116,9 @@ export default class BatteryPowerMonitor extends Extension {
             this._upClient.disconnect(this._upSignalId2);
             this._upClient = null;
         }
+        this._displayDevice = null;
+        this._batteryDevices = null;
+        this._batterySource = null;
 
         destroyCircleIndicator();
         destroyPortraitIndicator();
@@ -206,11 +126,10 @@ export default class BatteryPowerMonitor extends Extension {
         resetPowerToggleStyles(Main.panel.statusArea.quickSettings?._system, true);
         setStockBatteryStyle(null);
         restoreStockBattery();
-        restoreLabel();
-        resetBatteryCorrection();
         clearSvgCache();
 
         Logger.info('Batt-Watt disabled.');
+        Logger.stop();
     }
 
     _updateInterval(seconds) {
@@ -227,37 +146,21 @@ export default class BatteryPowerMonitor extends Extension {
         }
     }
 
-    // Removed _bindBattery as it is replaced by _overrideSync which hooks into GNOME's event loop directly.
+    /** @returns {object[]|null} Physical batteries, or null when UPower could not list devices. */
+    _listBatteries() {
+        return this._upClient?.get_devices()?.filter(device => device.kind === UPower.DeviceKind.BATTERY) ?? null;
+    }
 
     _getBattery() {
         const quickSettings = Main.panel?.statusArea?.quickSettings;
         const powerToggleProxy = quickSettings?._system?._systemItem?.powerToggle?._proxy;
 
-        // Use UPower client display device if available and appropriate
-        if (this._upClient) {
-            // display_device is often the composite battery
-            const displayDev = this._upClient.display_device;
-            if (displayDev && displayDev.kind === UPower.DeviceKind.BATTERY) {
-                return displayDev;
-            }
-
-            // Fallback to iterating devices
-            const devices = this._upClient.get_devices();
-            for (let i = 0; i < devices.length; i++) {
-                const device = devices[i];
-                if (device.kind === UPower.DeviceKind.BATTERY) {
-                    return device;
-                }
-            }
-        }
-
-        // GNOME can still expose a usable power toggle proxy even when UPower
-        // does not report a BATTERY-kind device. Older releases relied on this path.
-        if (powerToggleProxy) {
-            return powerToggleProxy;
-        }
-
-        return null;
+        return selectBatterySource(
+            this._settings.get_int('battery'),
+            this._displayDevice?.kind === UPower.DeviceKind.BATTERY ? this._displayDevice : null,
+            (this._batteryDevices ??= this._listBatteries()) ?? [],
+            powerToggleProxy,
+        );
     }
 
     _updateBatteryVisibility() {
@@ -266,7 +169,10 @@ export default class BatteryPowerMonitor extends Extension {
         // Prevent memory leaks by purging old SVG cache entries periodically
         purgeSvgCache();
 
-        const proxy = this._getBattery();
+        this._batterySource = this._getBattery();
+        // Reuse the regular refresh when the Shell indicator is not ready at login.
+        enableSyncOverride(this._settings, () => this._batterySource);
+        const proxy = this._batterySource?.device;
 
         if (!proxy) {
             setStockBatteryStyle(null);
@@ -275,6 +181,7 @@ export default class BatteryPowerMonitor extends Extension {
             destroyPortraitIndicator();
             destroyLandscapeIndicator();
             Logger.debug('No battery device found. Restoring stock indicator.');
+            forceSync();
             return;
         }
 

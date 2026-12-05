@@ -1,6 +1,6 @@
 import UPower from 'gi://UPowerGlib';
-import { getBatteryStatus } from './upower.js';
-import { isChargingState } from './utils.js';
+import { BATTERIES } from './constants.js';
+import { readFileSafely } from './system.js';
 
 /**
  * Clamp percentage to 0-100 range.
@@ -67,9 +67,14 @@ export function getEffectiveBatteryValues(proxy, settings) {
     const fakeDischarging = debug && settings.get_boolean('fake-discharging');
 
     if (!fakeCharging && !fakeDischarging) {
+        const name = proxy.native_path?.split('/').at(-1);
+        const kernelCharging =
+            (rawState == null || rawState === UPower.DeviceState.UNKNOWN) &&
+            Object.hasOwn(BATTERIES, name) &&
+            readFileSafely(`${BATTERIES[name]}status`, '') === 'Charging';
         return {
             percentage: Math.round(rawPercentage),
-            state: rawState,
+            state: kernelCharging ? UPower.DeviceState.CHARGING : rawState,
             fakeCharging: false,
             fakeDischarging: false,
         };
@@ -150,9 +155,8 @@ export function getSettingsSnapshot(settings) {
  */
 export function buildIndicatorStatus(proxy, settings) {
     const { percentage, state, fakeCharging, fakeDischarging } = getEffectiveBatteryValues(proxy, settings);
-    const status = getBatteryStatus();
+    const realCharging = state === UPower.DeviceState.CHARGING;
     const snapshot = getSettingsSnapshot(settings);
-    const realCharging = isChargingState({ state, State: state }, status);
 
     return {
         percentage,

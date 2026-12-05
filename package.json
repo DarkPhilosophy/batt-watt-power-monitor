@@ -24,9 +24,9 @@
     "package": "./package.sh",
     "sync:gnome-badge": "node .scripts/sync-gnome-badge.mjs",
     "test": "node --test test/*.test.mjs",
-    "test:gjs": "gjs -m test/utils.gjs.mjs",
+    "test:gjs": "gjs -m test/utils.gjs.mjs && gjs -m test/settings-migration.gjs.mjs && gjs -m test/logger.gjs.mjs",
     "validate": "node .scripts/validate-build.mjs && node .scripts/scan-leaks.mjs && node .scripts/detect-duplicate-symbols.mjs"
   },
   "type": "module",
-  "version": "23.0.0"
+  "version": "24.0.0"
 }

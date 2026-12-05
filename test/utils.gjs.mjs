@@ -1,4 +1,4 @@
-// Runs under GJS (gjs -m) because utils.js imports gi://UPowerGlib.
+// Exercise the shared UI formatting utilities under the extension runtime.
 import {
     clamp01,
     formatTimeRemaining,

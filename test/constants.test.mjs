@@ -7,7 +7,6 @@ import {
     CACHE_AGE_MS,
     CACHE_MAX_ENTRIES,
     CIRCLE,
-    MAX_CALLS_PER_SECOND,
     PURGE_INTERVAL_MS,
 } from '../extension/library/constants.js';
 
@@ -25,8 +24,7 @@ test('circle geometry constants are sane', () => {
     assert.equal(CIRCLE.ARC_START_ANGLE, -Math.PI / 2); // starts at 12 o'clock
 });
 
-test('rate and cache limits are positive', () => {
-    assert.ok(MAX_CALLS_PER_SECOND > 0);
+test('cache and indicator size limits are positive', () => {
     assert.ok(CACHE_AGE_MS > 0);
     assert.ok(PURGE_INTERVAL_MS > 0);
     assert.ok(CACHE_MAX_ENTRIES > 0);
